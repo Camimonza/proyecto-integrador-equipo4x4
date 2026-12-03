@@ -1,3 +1,6 @@
 *.venv/
 __pycache__/
 *.pyc
+
+datos/conversaciones_clientes.json
+datos/reuniones_samu.json
