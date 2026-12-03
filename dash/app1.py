@@ -28,31 +28,52 @@ VERDE = "#10B981"
 AMBAR = "#F59E0B"
 
 # ---------------------------------------------------------------------
-# Carga de artefactos del modelo (si existen en ../models o ./models)
+# Búsqueda y carga automática de artefactos y datos (data/ o datos/)
 # ---------------------------------------------------------------------
-
 RUTA_BASE = os.path.dirname(os.path.abspath(__file__))
 
-POSIBLES_MODELOS = [
-    os.path.join(RUTA_BASE, "..", "models", "modelo_churn_30d.joblib"),
-    os.path.join(RUTA_BASE, "models", "modelo_churn_30d.joblib"),
-]
-POSIBLES_DATOS_CORTE = [
-    os.path.join(RUTA_BASE, "..", "datos", "base_cuenta_corte.csv"),
-    os.path.join(RUTA_BASE, "datos", "base_cuenta_corte.csv"),
-]
 
-ARTEFACTO_MODELO = None
-for ruta in POSIBLES_MODELOS:
-    if os.path.exists(ruta):
-        ARTEFACTO_MODELO = joblib.load(ruta)
-        break
+def buscar_archivo(rutas_relativas):
+    for rel in rutas_relativas:
+        ruta = os.path.join(RUTA_BASE, *rel)
+        if os.path.exists(ruta):
+            return ruta
+    return None
 
-BASE_CORTE_DEFAULT = None
-for ruta in POSIBLES_DATOS_CORTE:
-    if os.path.exists(ruta):
-        BASE_CORTE_DEFAULT = pd.read_csv(ruta)
-        break
+
+RUTA_MODELO = buscar_archivo([
+    ("..", "models", "modelo_churn_30d.joblib"),
+    ("models", "modelo_churn_30d.joblib"),
+])
+
+RUTA_COBROS_DEFAULT = buscar_archivo([
+    ("..", "data", "cobros_partidas.csv"),
+    ("data", "cobros_partidas.csv"),
+    ("..", "datos", "cobros_partidas.csv"),
+    ("datos", "cobros_partidas.csv"),
+])
+
+RUTA_HO5_DEFAULT = buscar_archivo([
+    ("..", "data", "HO5_Churn_Engine_Output_2026-10-31.csv"),
+    ("data", "HO5_Churn_Engine_Output_2026-10-31.csv"),
+    ("..", "datos", "HO5_Churn_Engine_Output_2026-10-31.csv"),
+    ("datos", "HO5_Churn_Engine_Output_2026-10-31.csv"),
+    ("..", "data", "scores_bi_2026-10-31.csv"),
+    ("data", "scores_bi_2026-10-31.csv"),
+    ("..", "datos", "scores_bi_2026-10-31.csv"),
+    ("datos", "scores_bi_2026-10-31.csv"),
+])
+
+RUTA_CORTE_DEFAULT = buscar_archivo([
+    ("..", "data", "base_cuenta_corte.csv"),
+    ("data", "base_cuenta_corte.csv"),
+    ("..", "datos", "base_cuenta_corte.csv"),
+    ("datos", "base_cuenta_corte.csv"),
+])
+
+ARTEFACTO_MODELO = joblib.load(RUTA_MODELO) if RUTA_MODELO else None
+HO5_DEFAULT = pd.read_csv(RUTA_HO5_DEFAULT) if RUTA_HO5_DEFAULT else None
+BASE_CORTE_DEFAULT = pd.read_csv(RUTA_CORTE_DEFAULT) if RUTA_CORTE_DEFAULT else None
 
 # Estilos
 ESTILO_PAGINA = {
@@ -132,7 +153,7 @@ ESTILO_GRAFICA = dict(
     plot_bgcolor="rgba(0,0,0,0)",
     paper_bgcolor="rgba(255,255,255,1)",
     font=dict(color=NAVY),
-    title_font=dict(color=NAVY, size=18),
+    title_font=dict(color=NAVY, size=16),
     margin=dict(t=50, b=30, l=20, r=20),
 )
 
@@ -158,12 +179,16 @@ MAX_SESIONES = 8
 
 
 def guardar_datos(df, sesion_anterior=None):
-    if sesion_anterior:
+    if sesion_anterior and sesion_anterior != "default":
         CACHE.pop(sesion_anterior, None)
     sesion = uuid.uuid4().hex
     CACHE[sesion] = df
     while len(CACHE) > MAX_SESIONES:
-        CACHE.popitem(last=False)
+        clave_vieja = next(iter(CACHE))
+        if clave_vieja == "default" and len(CACHE) > 1:
+            CACHE.move_to_end("default")
+            clave_vieja = next(iter(CACHE))
+        CACHE.pop(clave_vieja, None)
     return sesion
 
 
@@ -213,8 +238,62 @@ def preparar_datos(df):
     return df, antes - len(df)
 
 
+# Cargar cobros_partidas.csv por defecto si existe
+DF_COBROS_DEFAULT = None
+if RUTA_COBROS_DEFAULT:
+    try:
+        df_tmp = pd.read_csv(RUTA_COBROS_DEFAULT)
+        DF_COBROS_DEFAULT, _ = preparar_datos(df_tmp)
+        CACHE["default"] = DF_COBROS_DEFAULT
+    except Exception:
+        DF_COBROS_DEFAULT = None
+
+
+def extraer_importancia_modelo():
+    """Extrae los coeficientes de la regresión logística desde ARTEFACTO_MODELO."""
+    if ARTEFACTO_MODELO is None:
+        return pd.DataFrame()
+    try:
+        pipe = ARTEFACTO_MODELO["pipeline"]
+        clf = pipe.steps[-1][1]
+        if not hasattr(clf, "coef_"):
+            return pd.DataFrame()
+
+        coefs = clf.coef_[0]
+        nombres = None
+        if len(pipe.steps) > 1 and hasattr(pipe.steps[0][1], "get_feature_names_out"):
+            try:
+                nombres = list(pipe.steps[0][1].get_feature_names_out())
+            except Exception:
+                nombres = None
+
+        if nombres is None or len(nombres) != len(coefs):
+            cols = ARTEFACTO_MODELO.get("cols_num", []) + ARTEFACTO_MODELO.get("cols_cat", [])
+            if len(cols) == len(coefs):
+                nombres = cols
+            else:
+                nombres = [f"Variable {i+1}" for i in range(len(coefs))]
+
+        nombres_limpios = [
+            n.replace("num__", "").replace("cat__", "").replace("_", " ")
+            for n in nombres
+        ]
+        df_imp = pd.DataFrame({
+            "Variable": nombres_limpios,
+            "Coeficiente": coefs,
+            "Abs": np.abs(coefs),
+            "Direccion": np.where(coefs >= 0, "Aumenta riesgo", "Reduce riesgo"),
+        }).sort_values("Abs", ascending=False).head(10).sort_values("Coeficiente")
+        return df_imp
+    except Exception:
+        return pd.DataFrame()
+
+
+DF_IMPORTANCIA = extraer_importancia_modelo()
+
+
 # ---------------------------------------------------------------------
-# Ingeniería de características (replica la tabla cuenta-corte del notebook)
+# Ingeniería de características (para contraste histórico o CSV nuevo)
 # ---------------------------------------------------------------------
 def construir_base_corte_desde_partidas(df):
     """Construye la base cuenta-corte desde el CSV de partidas y aplica mod30."""
@@ -248,7 +327,6 @@ def construir_base_corte_desde_partidas(df):
         ]
         cuentas_fut = set(fut_paid["account_id"].unique())
 
-        # Cuentas activas (con al menos 1 pago previo)
         cuentas_activas = hist_paid["account_id"].unique()
         if len(cuentas_activas) == 0:
             continue
@@ -278,7 +356,6 @@ def construir_base_corte_desde_partidas(df):
 
     base = pd.concat(registros, ignore_index=True)
 
-    # Aplicar el modelo entrenado si está disponible
     if ARTEFACTO_MODELO is not None:
         pipe = ARTEFACTO_MODELO["pipeline"]
         cols = ARTEFACTO_MODELO["cols_num"] + ARTEFACTO_MODELO["cols_cat"]
@@ -287,7 +364,6 @@ def construir_base_corte_desde_partidas(df):
                 base[c] = 0 if c in ARTEFACTO_MODELO["cols_num"] else "desconocido"
         base["prob_churn_30d"] = pipe.predict_proba(base[cols])[:, 1]
     else:
-        # Heurística de respaldo si aún no se exporta el .joblib
         score = 1 / (1 + np.exp(-(0.06 * (base["dias_desde_ultimo_pago"] - 25) - 0.15 * base["pagos_prev"])))
         base["prob_churn_30d"] = score
 
@@ -340,17 +416,19 @@ COLUMNAS_TABLA = [
     {"name": "Última Factura", "id": "Ultima_Factura"},
 ]
 
-# Tabla de cuentas en riesgo (Modelo ML)
+# Tabla de cuentas en riesgo (compatible con HO5_Churn_Engine_Output y cálculo en vivo)
 COLUMNAS_TABLA_ML = [
     {"name": "Cuenta", "id": "account_id"},
     {"name": "Moneda", "id": "moneda_principal"},
-    {"name": "Concepto Principal", "id": "concepto_principal"},
-    {"name": "Pagos Previos", "id": "pagos_prev", "type": "numeric"},
-    {"name": "Días sin pago", "id": "dias_desde_ultimo_pago", "type": "numeric"},
-    {"name": "Monto Histórico", "id": "monto_prev", "type": "numeric",
+    {"name": "Plan / Concepto", "id": "plan_concepto"},
+    {"name": "Pagos Prev.", "id": "pagos_prev", "type": "numeric"},
+    {"name": "Días sin pago", "id": "dias_sin_pago", "type": "numeric"},
+    {"name": "Valor Mensual / Hist.", "id": "valor_riesgo", "type": "numeric",
      "format": FormatTemplate.money(2)},
     {"name": "Prob. Churn 30d", "id": "prob_pct"},
     {"name": "Nivel de Riesgo", "id": "nivel_riesgo"},
+    {"name": "Acción Sugerida", "id": "accion_sugerida"},
+    {"name": "Canal", "id": "canal_contacto"},
 ]
 
 
@@ -361,9 +439,10 @@ def tabla(id_tabla, columnas=COLUMNAS_TABLA):
         data=[],
         page_size=10,
         sort_action="native",
+        style_table={"overflowX": "auto"},
         style_header={"backgroundColor": NAVY, "color": BLANCO,
                       "fontWeight": "600", "border": "none"},
-        style_cell={"fontFamily": "Arial", "padding": "8px",
+        style_cell={"fontFamily": "Arial", "padding": "8px", "fontSize": "13px",
                     "textAlign": "left", "border": f"1px solid {BORDE}"},
         style_data_conditional=[
             {"if": {"row_index": "odd"}, "backgroundColor": FONDO},
@@ -476,30 +555,57 @@ def vista_churn():
 
 
 def vista_prediccion():
-    """Pestaña 3: Modelo Predictivo de Churn (30 días), Contrastes e Inferencia."""
+    """Pestaña 3: Modelo Predictivo de Churn (30 días), Priorización Top-K y Explicabilidad."""
     estado_modelo = (
         "Modelo cargado: Regresión Logística Balanceada (mod30)"
         if ARTEFACTO_MODELO is not None
-        else "Aviso: archivo models/modelo_churn_30d.joblib no encontrado (usando aproximación)."
+        else "Aviso: models/modelo_churn_30d.joblib no encontrado (usando aproximación)."
     )
+    fuente_scores = (
+        f" | Motor de scoring: {os.path.basename(RUTA_HO5_DEFAULT)}"
+        if HO5_DEFAULT is not None
+        else " | Scoring calculado en vivo sobre el corte activo"
+    )
+
     return [
         html.Div([
-            html.Span(estado_modelo, style={
+            html.Span(estado_modelo + fuente_scores, style={
                 "backgroundColor": "#EDE9FE", "color": PURPLE,
                 "padding": "6px 12px", "borderRadius": "6px",
                 "fontSize": "13px", "fontWeight": "600"
             })
         ], style={"marginBottom": "18px"}),
 
+        # Controles Operativos (Capacidad Top-K y Umbral)
+        html.Div([
+            html.Div([
+                html.Label("Capacidad operativa semanal (Top-K cuentas a priorizar):",
+                           style={"fontWeight": "600", "fontSize": "13px", "color": NAVY}),
+                dcc.Slider(
+                    id="ml-slider-topk", min=10, max=100, step=10, value=30,
+                    marks={10: "Top 10", 20: "Top 20", 30: "Top 30", 50: "Top 50", 75: "Top 75", 100: "Top 100"},
+                ),
+            ], style={"flex": "1", "minWidth": "260px"}),
+
+            html.Div([
+                html.Label("Umbral de alerta para Riesgo Alto (%):",
+                           style={"fontWeight": "600", "fontSize": "13px", "color": NAVY}),
+                dcc.Slider(
+                    id="ml-slider-umbral", min=30, max=90, step=5, value=60,
+                    marks={30: "30%", 45: "45%", 60: "60%", 75: "75%", 90: "90%"},
+                ),
+            ], style={"flex": "1", "minWidth": "260px"}),
+        ], style={**ESTILO_TARJETA, "display": "flex", "gap": "30px", "flexWrap": "wrap", "marginBottom": "22px"}),
+
         # KPIs del Modelo Predictivo
         html.Div([
             tarjeta("Cuentas activas evaluadas", "ml-kpi-evaluadas", "En el último corte de 30 días"),
-            tarjeta("Cuentas en Riesgo Alto", "ml-kpi-alto-riesgo", "Probabilidad de churn ≥ 60%"),
-            tarjeta("Monto histórico en riesgo", "ml-kpi-monto-riesgo", "Suma acumulada de cuentas críticas"),
-            tarjeta("Probabilidad promedio", "ml-kpi-prob-media", "Riesgo medio de la cartera activa"),
+            tarjeta("Cuentas en Riesgo Alto", "ml-kpi-alto-riesgo", "Según el umbral seleccionado"),
+            tarjeta("Valor en riesgo (Top-K)", "ml-kpi-monto-riesgo", "Suma de valor en la lista prioritaria"),
+            tarjeta("Probabilidad promedio", "ml-kpi-prob-media", "Score medio de la cartera activa"),
         ], style=ESTILO_FILA),
 
-        # Sección 1: Simulador Interactivo de Riesgo Individual + Gráfica de Contraste
+        # Sección 1: Simulador What-If + Explicabilidad del Modelo
         html.Div([
             # Columna Izquierda: Simulador
             html.Div([
@@ -543,11 +649,26 @@ def vista_prediccion():
                     "marginTop": "20px", "padding": "16px", "borderRadius": "10px",
                     "backgroundColor": FONDO, "border": f"1px solid {BORDE}", "textAlign": "center"
                 }),
-            ], style={**ESTILO_TARJETA, "flex": "1.1"}),
+            ], style={**ESTILO_TARJETA, "flex": "1.05"}),
 
-            # Columna Derecha: Contraste de Hipótesis y Distribución
+            # Columna Derecha: Explicabilidad (Coeficientes del modelo)
             html.Div([
-                html.H3("Validación Estadística (Contraste Mann-Whitney U)", style={"color": NAVY, "marginTop": "0"}),
+                html.H3("Explicabilidad del Modelo (Peso de Variables)", style={"color": NAVY, "marginTop": "0"}),
+                html.P("Coeficientes estandarizados de la Regresión Logística (mod30). "
+                       "Valores positivos empujan el riesgo de churn; negativos actúan como factor protector.",
+                       style={"fontSize": "13px", "color": "#68778D", "marginBottom": "8px"}),
+                dcc.Graph(id="grafica-importancia-ml"),
+            ], style={**ESTILO_TARJETA, "flex": "1.15"}),
+        ], style=ESTILO_FILA),
+
+        # Sección 2: Distribución de Riesgo + Contraste Mann-Whitney U
+        html.Div([
+            html.Div([
+                dcc.Graph(id="grafica-dist-riesgo"),
+            ], style={**ESTILO_TARJETA, "flex": "1"}),
+
+            html.Div([
+                html.H3("Validación Estadística (Mann-Whitney U)", style={"color": NAVY, "marginTop": "0"}),
                 html.Div([
                     html.Label("Variable a contrastar (Churn vs. Retenida):", style={"fontWeight": "600", "fontSize": "13px"}),
                     dcc.Dropdown(
@@ -561,25 +682,62 @@ def vista_prediccion():
                         value="dias_desde_ultimo_pago",
                         clearable=False,
                     ),
-                ], style={"marginBottom": "10px"}),
-                html.Div(id="ml-texto-hipotesis", style={"fontSize": "13px", "color": "#475569", "marginBottom": "8px"}),
+                ], style={"marginBottom": "8px"}),
+                html.Div(id="ml-texto-hipotesis", style={"fontSize": "12px", "color": "#475569", "marginBottom": "6px"}),
                 dcc.Graph(id="grafica-contraste-ml"),
-            ], style={**ESTILO_TARJETA, "flex": "1.2"}),
+            ], style={**ESTILO_TARJETA, "flex": "1"}),
         ], style=ESTILO_FILA),
 
-        # Sección 2: Gráfica de distribución de riesgo y Tabla prioritaria
-        html.Div([
-            html.Div(dcc.Graph(id="grafica-dist-riesgo"), style=ESTILO_TARJETA),
-        ], style={"marginBottom": "25px"}),
-
-        html.H3("Top 50 Cuentas Activas Ordenadas por Riesgo de Churn (30 días)", style={"color": NAVY}),
+        # Sección 3: Tabla Prioritaria Top-K
+        html.H3(id="titulo-tabla-ml", children="Lista Prioritaria de Cuentas en Riesgo (30 días)", style={"color": NAVY}),
         tabla("tabla-riesgo-ml", COLUMNAS_TABLA_ML),
+
+        # Sección 4: Metodología, Alcance y Limitaciones (requisito de rúbrica)
+        html.Div([
+            html.H4("Metodología, Supuestos y Limitaciones del Modelo", style={"color": NAVY, "marginTop": "0", "marginBottom": "10px"}),
+            html.Ul([
+                html.Li([html.Strong("Horizonte y granularidad: "),
+                         "Predicción de churn a 30 días evaluada a nivel cuenta-corte (una observación por cuenta activa en cada corte mensual)."]),
+                html.Li([html.Strong("Enfoque operativo (Priorización Top-K): "),
+                         "El modelo usa Regresión Logística con balanceo de clases (class_weight='balanced') para maximizar la detección de cuentas en riesgo. "
+                         "Por ello, las probabilidades crudas tienden a ser altas y se utilizan principalmente como ranking de priorización ajustado a la capacidad semanal del equipo (slider Top-K)."]),
+                html.Li([html.Strong("Alcance de datos: "),
+                         "Las señales provienen exclusivamente del histórico de facturación y cobranza. No incluye telemetría de uso del producto, tickets de soporte ni encuestas NPS."]),
+                html.Li([html.Strong("Censura al final del periodo: "),
+                         "El último corte activo se utiliza únicamente para inferencia operativa y se excluye del contraste estadístico histórico (Mann-Whitney U) para evitar sesgo por ventana incompleta."]),
+            ], style={"margin": "0", "paddingLeft": "20px", "fontSize": "13px", "color": "#475569", "lineHeight": "1.6"}),
+        ], style={**ESTILO_TARJETA, "marginTop": "25px", "backgroundColor": "#FAF9FE"}),
     ]
+
+
+# Valores iniciales para los filtros si cobros_partidas.csv cargó automáticamente
+if DF_COBROS_DEFAULT is not None:
+    _ESTADOS_INIT = sorted(DF_COBROS_DEFAULT["estado_factura"].unique())
+    _MONEDAS_INIT = sorted(DF_COBROS_DEFAULT["moneda"].unique())
+    _MONEDAS_VAL_INIT = ["MXN"] if "MXN" in _MONEDAS_INIT else _MONEDAS_INIT[:1]
+    _CONCEPTOS_INIT = sorted(DF_COBROS_DEFAULT["concepto"].unique())
+    _CUENTAS_INIT = sorted(DF_COBROS_DEFAULT["account_id"].unique())
+    _FECHA_MIN_INIT = DF_COBROS_DEFAULT["fecha_factura"].min().date()
+    _FECHA_MAX_INIT = DF_COBROS_DEFAULT["fecha_factura"].max().date()
+    _SESION_INIT = "default"
+    _ESTILO_BIENVENIDA_INIT = {**ESTILO_TARJETA, "display": "none"}
+    _ESTILO_DASH_INIT = {"display": "block"}
+    _MSG_CARGA_INIT = f"Cargado automáticamente: {len(DF_COBROS_DEFAULT):,} partidas."
+    _SUBTITULO_INIT = f"Datos del {_FECHA_MIN_INIT:%d-%b-%Y} al {_FECHA_MAX_INIT:%d-%b-%Y} (carga automática desde {os.path.basename(RUTA_COBROS_DEFAULT)})"
+else:
+    _ESTADOS_INIT, _MONEDAS_INIT, _MONEDAS_VAL_INIT = [], [], []
+    _CONCEPTOS_INIT, _CUENTAS_INIT = [], []
+    _FECHA_MIN_INIT, _FECHA_MAX_INIT = None, None
+    _SESION_INIT = None
+    _ESTILO_BIENVENIDA_INIT = {**ESTILO_TARJETA, "display": "block"}
+    _ESTILO_DASH_INIT = {"display": "none"}
+    _MSG_CARGA_INIT = "No se detectó cobros_partidas.csv en data/ o datos/. Sube un archivo."
+    _SUBTITULO_INIT = ""
 
 
 # Layout principal
 app.layout = html.Div([
-    dcc.Store(id="almacen-sesion", storage_type="memory"),
+    dcc.Store(id="almacen-sesion", storage_type="memory", data=_SESION_INIT),
     dcc.Download(id="descarga-plantilla"),
 
     # Barra lateral
@@ -588,25 +746,33 @@ app.layout = html.Div([
         dcc.Upload(
             id="subir-csv",
             children=html.Div([
-                "Arrastra tu CSV aquí o ",
+                "Opcional: sube otro CSV o ",
                 html.A("selecciónalo", style={"color": LAVENDER, "fontWeight": "600", "textDecoration": "underline"}),
             ]),
             style=ESTILO_UPLOAD,
             multiple=False,
             max_size=50 * 1024 * 1024,
         ),
-        html.Div(id="mensaje-carga", style={"color": BLANCO, "fontSize": "13px", "marginTop": "10px"}),
+        html.Div(id="mensaje-carga", children=_MSG_CARGA_INIT,
+                 style={"color": BLANCO, "fontSize": "12px", "marginTop": "10px"}),
         html.Button("Descargar plantilla CSV", id="boton-plantilla", n_clicks=0, style=ESTILO_BOTON),
 
         html.H2("Filtros (Cobranza)", style={"color": BLANCO, "marginTop": "30px"}),
-        filtro("Estado de Factura", dcc.Dropdown(id="filtro-estado", options=[], value=[], multi=True)),
-        filtro("Moneda", dcc.Dropdown(id="filtro-moneda", options=[], value=[], multi=True)),
-        filtro("Concepto", dcc.Dropdown(id="filtro-concepto", options=[], value=[], multi=True)),
-        filtro("Cuenta (vacío = todas)", dcc.Dropdown(id="filtro-cuenta", options=[], value=[], multi=True, placeholder="Buscar cuenta...")),
+        filtro("Estado de Factura", dcc.Dropdown(id="filtro-estado", options=_ESTADOS_INIT, value=_ESTADOS_INIT, multi=True)),
+        filtro("Moneda", dcc.Dropdown(id="filtro-moneda", options=_MONEDAS_INIT, value=_MONEDAS_VAL_INIT, multi=True)),
+        filtro("Concepto", dcc.Dropdown(id="filtro-concepto", options=_CONCEPTOS_INIT, value=_CONCEPTOS_INIT, multi=True)),
+        filtro("Cuenta (vacío = todas)", dcc.Dropdown(id="filtro-cuenta", options=_CUENTAS_INIT, value=[], multi=True, placeholder="Buscar cuenta...")),
         filtro("Prorrateo", dcc.Dropdown(id="filtro-prorrateo", options=OPCIONES_PRORRATEO, value="todas", clearable=False)),
         filtro("Descuento", dcc.Dropdown(id="filtro-descuento", options=OPCIONES_DESCUENTO, value="todas", clearable=False)),
         filtro("Partidas en $0", dcc.Dropdown(id="filtro-ceros", options=OPCIONES_CEROS, value="mostrar", clearable=False)),
-        filtro("Periodo", dcc.DatePickerRange(id="filtro-periodo", display_format="DD/MM/YYYY")),
+        filtro("Periodo", dcc.DatePickerRange(
+            id="filtro-periodo",
+            display_format="DD/MM/YYYY",
+            min_date_allowed=_FECHA_MIN_INIT,
+            max_date_allowed=_FECHA_MAX_INIT,
+            start_date=_FECHA_MIN_INIT,
+            end_date=_FECHA_MAX_INIT,
+        )),
     ], style=ESTILO_SIDEBAR),
 
     # Contenido principal
@@ -619,10 +785,10 @@ app.layout = html.Div([
                    "Al cargarlo se activarán las vistas de Cobranza, Churn histórico y el Modelo Predictivo a 30 días."),
             html.P("Columnas necesarias:", style={"fontWeight": "600", "marginBottom": "4px"}),
             html.Code(", ".join(COLUMNAS_REQUERIDAS)),
-        ], style={**ESTILO_TARJETA, "display": "block"}),
+        ], style=_ESTILO_BIENVENIDA_INIT),
 
-        html.Div(id="contenido-dashboard", style={"display": "none"}, children=[
-            html.P(id="subtitulo-datos", style={"color": "#68778D"}),
+        html.Div(id="contenido-dashboard", style=_ESTILO_DASH_INIT, children=[
+            html.P(id="subtitulo-datos", children=_SUBTITULO_INIT, style={"color": "#68778D"}),
             dcc.Tabs(
                 id="vista",
                 value="cobranza",
@@ -643,7 +809,7 @@ app.layout = html.Div([
 
 
 # ---------------------------------------------------------------------
-# Callback 1: Cargar CSV y preparar filtros
+# Callback 1: Cargar CSV opcional y actualizar filtros
 # ---------------------------------------------------------------------
 @app.callback(
     Output("almacen-sesion", "data"),
@@ -710,7 +876,7 @@ def cargar_csv(contenido, nombre, sesion_anterior):
         fecha_min, fecha_max, fecha_min, fecha_max,
         {"display": "block"},
         {"display": "none"},
-        f"Datos del {fecha_min:%d-%b-%Y} al {fecha_max:%d-%b-%Y}",
+        f"Datos del {fecha_min:%d-%b-%Y} al {fecha_max:%d-%b-%Y} (archivo subido: {nombre})",
     )
 
 
@@ -884,99 +1050,150 @@ def actualizar_churn(sesion):
 
 
 # ---------------------------------------------------------------------
-# Callback 4: Predicción ML y Contrastes de Hipótesis
+# Callback 4: Predicción ML, Priorización Top-K, Explicabilidad y Contraste
 # ---------------------------------------------------------------------
 @app.callback(
     Output("ml-kpi-evaluadas", "children"),
     Output("ml-kpi-alto-riesgo", "children"),
     Output("ml-kpi-monto-riesgo", "children"),
     Output("ml-kpi-prob-media", "children"),
+    Output("grafica-importancia-ml", "figure"),
     Output("grafica-contraste-ml", "figure"),
     Output("ml-texto-hipotesis", "children"),
     Output("grafica-dist-riesgo", "figure"),
+    Output("titulo-tabla-ml", "children"),
     Output("tabla-riesgo-ml", "data"),
     Input("almacen-sesion", "data"),
     Input("ml-var-contraste", "value"),
+    Input("ml-slider-topk", "value"),
+    Input("ml-slider-umbral", "value"),
 )
-def actualizar_prediccion(sesion, var_contraste):
+def actualizar_prediccion(sesion, var_contraste, top_k, umbral_pct):
+    umbral = (umbral_pct or 60) / 100.0
+    top_k = int(top_k or 30)
+
+    # 1. Gráfica de explicabilidad (coeficientes del modelo)
+    if not DF_IMPORTANCIA.empty:
+        fig_imp = px.bar(
+            DF_IMPORTANCIA, x="Coeficiente", y="Variable", orientation="h",
+            color="Direccion",
+            color_discrete_map={"Aumenta riesgo": ROJO, "Reduce riesgo": VERDE},
+            title="Top variables que impulsan el riesgo (mod30)",
+        )
+        fig_imp.update_layout(**ESTILO_GRAFICA, legend_title_text="", yaxis_title="")
+    else:
+        fig_imp = px.scatter(title="Coeficientes no disponibles (verifica models/modelo_churn_30d.joblib)")
+        fig_imp.update_layout(**ESTILO_GRAFICA)
+
+    # 2. Base histórica para contraste estadístico (Mann-Whitney U)
     datos = CACHE.get(sesion) if sesion else None
     if datos is not None:
-        base = construir_base_corte_desde_partidas(datos)
+        base_hist = construir_base_corte_desde_partidas(datos)
     elif BASE_CORTE_DEFAULT is not None:
-        base = BASE_CORTE_DEFAULT.copy()
+        base_hist = BASE_CORTE_DEFAULT.copy()
     else:
-        fig = px.scatter(title="Sube un CSV para evaluar riesgo")
-        return "—", "—", "—", "—", fig, "", fig, []
+        base_hist = pd.DataFrame()
 
-    if base.empty:
-        fig = px.scatter(title="Sin suficientes cortes temporales")
-        return "0", "0", "$0", "0%", fig, "", fig, []
+    if not base_hist.empty:
+        hist = base_hist[base_hist["es_ultimo_corte"] == 0] if "es_ultimo_corte" in base_hist.columns else base_hist
+        if hist.empty:
+            hist = base_hist
+        g_ret = hist[hist["churn_30d"] == 0][var_contraste].dropna()
+        g_chu = hist[hist["churn_30d"] == 1][var_contraste].dropna()
 
-    # 1. Contraste estadístico sobre cortes históricos (excluyendo el último corte censurado)
-    hist = base[base["es_ultimo_corte"] == 0] if "es_ultimo_corte" in base.columns else base
-    if hist.empty:
-        hist = base
+        if len(g_ret) > 0 and len(g_chu) > 0:
+            _, p_val = mannwhitneyu(g_ret, g_chu, alternative="two-sided")
+            texto_hip = (
+                f"Mediana Retenidas: {g_ret.median():,.2f} vs. Churn: {g_chu.median():,.2f} | "
+                f"p-valor = {p_val:.2e} "
+                f"({'Significativa' if p_val < 0.05 else 'No significativa'})."
+            )
+        else:
+            texto_hip = "Datos insuficientes para contraste."
 
-    g_ret = hist[hist["churn_30d"] == 0][var_contraste].dropna()
-    g_chu = hist[hist["churn_30d"] == 1][var_contraste].dropna()
+        df_plot = hist.copy()
+        df_plot["Estado_30d"] = df_plot["churn_30d"].map({0: "Retenida (0)", 1: "Churn 30d (1)"})
+        fig_box = px.box(
+            df_plot, x="Estado_30d", y=var_contraste, color="Estado_30d",
+            color_discrete_map={"Retenida (0)": PURPLE, "Churn 30d (1)": ROJO},
+            points=False,
+            title=f"Distribución de {var_contraste} por desenlace",
+        )
+        fig_box.update_layout(**ESTILO_GRAFICA, showlegend=False)
+    else:
+        texto_hip = "Sube cobros_partidas.csv para calcular el contraste histórico."
+        fig_box = px.scatter(title="Sin datos históricos para contraste")
+        fig_box.update_layout(**ESTILO_GRAFICA)
 
-    if len(g_ret) > 0 and len(g_chu) > 0:
-        _, p_val = mannwhitneyu(g_ret, g_chu, alternative="two-sided")
-        texto_hip = (
-            f"Mediana Retenidas: {g_ret.median():,.2f} vs. Mediana Churn: {g_chu.median():,.2f} | "
-            f"Prueba Mann-Whitney U p-valor = {p_val:.4e} "
-            f"({'Diferencia estadísticamente significativa' if p_val < 0.05 else 'Sin diferencia significativa'})."
+    # 3. Datos de scoring del último corte:
+    # Si estamos en la sesión por defecto y existe HO5_Churn_Engine_Output, lo usamos directamente.
+    if sesion == "default" and HO5_DEFAULT is not None and not HO5_DEFAULT.empty:
+        scoring = HO5_DEFAULT.copy()
+        scoring["prob_churn_30d"] = pd.to_numeric(scoring["p_churn_30d"], errors="coerce")
+        scoring["valor_riesgo"] = pd.to_numeric(scoring.get("valor_mensual_reciente", 0), errors="coerce").fillna(0)
+        scoring["dias_sin_pago"] = pd.to_numeric(scoring.get("dias_sin_pago", 0), errors="coerce").fillna(0)
+        scoring["plan_concepto"] = scoring.get("plan_base_principal", "—")
+        scoring["accion_sugerida"] = scoring.get("accion_sugerida", "Revisar cuenta")
+        scoring["canal_contacto"] = scoring.get("canal_contacto", "Email / CS")
+    elif not base_hist.empty:
+        scoring = base_hist[base_hist["corte"] == base_hist["corte"].max()].copy()
+        scoring["valor_riesgo"] = scoring["monto_prev"]
+        scoring["dias_sin_pago"] = scoring["dias_desde_ultimo_pago"]
+        scoring["plan_concepto"] = scoring["concepto_principal"]
+        scoring["accion_sugerida"] = np.where(
+            scoring["prob_churn_30d"] >= umbral, "Contacto proactivo CS", "Monitoreo"
+        )
+        scoring["canal_contacto"] = np.where(
+            scoring["prob_churn_30d"] >= umbral, "Llamada / WhatsApp", "Email"
         )
     else:
-        texto_hip = "Datos insuficientes para calcular prueba de hipótesis."
+        fig_vacio = px.scatter(title="Sin datos de scoring disponibles")
+        return "—", "—", "—", "—", fig_imp, fig_box, texto_hip, fig_vacio, "Sin datos", []
 
-    df_plot = hist.copy()
-    df_plot["Estado_30d"] = df_plot["churn_30d"].map({0: "Retenida (0)", 1: "Churn 30d (1)"})
-    fig_box = px.box(
-        df_plot, x="Estado_30d", y=var_contraste, color="Estado_30d",
-        color_discrete_map={"Retenida (0)": PURPLE, "Churn 30d (1)": ROJO},
-        points=False,
-        title=f"Distribución de {var_contraste} por desenlace a 30 días",
-    )
-    fig_box.update_layout(**ESTILO_GRAFICA, showlegend=False)
-
-    # 2. Scoring en el último corte activo
-    ultimo_corte = base[base["corte"] == base["corte"].max()].copy()
-    n_eval = len(ultimo_corte)
-    alto_riesgo = ultimo_corte[ultimo_corte["prob_churn_30d"] >= 0.60]
+    # KPIs dinámicos con Top-K y Umbral
+    n_eval = len(scoring)
+    alto_riesgo = scoring[scoring["prob_churn_30d"] >= umbral]
     n_alto = len(alto_riesgo)
-    monto_riesgo = alto_riesgo["monto_prev"].sum()
-    prob_media = ultimo_corte["prob_churn_30d"].mean()
+    prob_media = scoring["prob_churn_30d"].mean()
 
+    top_riesgo = scoring.sort_values("prob_churn_30d", ascending=False).head(top_k).copy()
+    monto_topk = top_riesgo["valor_riesgo"].sum()
+
+    # Histograma con línea de umbral interactiva
     fig_hist = px.histogram(
-        ultimo_corte, x="prob_churn_30d", nbins=25,
+        scoring, x="prob_churn_30d", nbins=25,
         title="Distribución de Probabilidad Predicha de Churn (Último corte activo)",
         labels={"prob_churn_30d": "Probabilidad de Churn a 30 días"},
         color_discrete_sequence=[PURPLE],
     )
-    fig_hist.add_vline(x=0.60, line_dash="dash", line_color=ROJO, annotation_text="Umbral Riesgo Alto (60%)")
+    fig_hist.add_vline(
+        x=umbral, line_dash="dash", line_color=ROJO,
+        annotation_text=f"Umbral ({umbral_pct}%)"
+    )
     fig_hist.update_layout(**ESTILO_GRAFICA)
 
-    # 3. Tabla Top 50 cuentas en mayor riesgo
-    top_riesgo = ultimo_corte.sort_values("prob_churn_30d", ascending=False).head(50).copy()
+    # Preparar tabla Top-K
     top_riesgo["prob_pct"] = (top_riesgo["prob_churn_30d"] * 100).round(1).astype(str) + "%"
     top_riesgo["nivel_riesgo"] = np.where(
-        top_riesgo["prob_churn_30d"] >= 0.60, "Alto",
-        np.where(top_riesgo["prob_churn_30d"] >= 0.35, "Medio", "Bajo")
+        top_riesgo["prob_churn_30d"] >= umbral, "Alto",
+        np.where(top_riesgo["prob_churn_30d"] >= max(umbral - 0.25, 0.20), "Medio", "Bajo")
     )
-    top_riesgo["monto_prev"] = top_riesgo["monto_prev"].round(2)
+    top_riesgo["valor_riesgo"] = top_riesgo["valor_riesgo"].round(2)
 
     columnas_disp = [c["id"] for c in COLUMNAS_TABLA_ML if c["id"] in top_riesgo.columns]
     registros_tabla = top_riesgo[columnas_disp].to_dict("records")
+    titulo_tabla = f"Top {min(top_k, n_eval)} Cuentas Prioritarias por Riesgo de Churn (Umbral ≥ {umbral_pct}%)"
 
     return (
         f"{n_eval:,}",
-        f"{n_alto:,}",
-        f"${monto_riesgo:,.0f}",
+        f"{n_alto:,} ({n_alto / n_eval:.0%})",
+        f"${monto_topk:,.0f}",
         f"{prob_media:.1%}",
+        fig_imp,
         fig_box,
         texto_hip,
         fig_hist,
+        titulo_tabla,
         registros_tabla,
     )
 
@@ -992,9 +1209,11 @@ def actualizar_prediccion(sesion, var_contraste):
     Input("sim-monto", "value"),
     Input("sim-moneda", "value"),
     Input("sim-descuento", "value"),
+    Input("ml-slider-umbral", "value"),
 )
-def simular_riesgo(dias, pagos, prop_paid, monto, moneda, descuento):
+def simular_riesgo(dias, pagos, prop_paid, monto, moneda, descuento, umbral_pct):
     monto = float(monto or 0)
+    umbral = (umbral_pct or 60) / 100.0
     fila = pd.DataFrame([{
         "pagos_prev": pagos,
         "monto_prev": monto,
@@ -1014,9 +1233,9 @@ def simular_riesgo(dias, pagos, prop_paid, monto, moneda, descuento):
     else:
         prob = float(1 / (1 + np.exp(-(0.06 * (dias - 25) - 0.15 * pagos + 1.5 * (1 - prop_paid)))))
 
-    if prob >= 0.60:
+    if prob >= umbral:
         color, etiqueta = ROJO, "RIESGO ALTO DE ABANDONO"
-    elif prob >= 0.35:
+    elif prob >= max(umbral - 0.25, 0.20):
         color, etiqueta = AMBAR, "RIESGO MODERADO"
     else:
         color, etiqueta = VERDE, "CUENTA SALUDABLE (BAJO RIESGO)"
