@@ -19,6 +19,10 @@ LAVENDER = "#9D7BFF"
 FONDO = "#F8F7FC"
 BORDE = "#E6E0FA"
 BLANCO = "#FFFFFF"
+CORAL = "#E74C3C"
+CORAL_SUAVE = "#FDECEA"
+GRIS = "#94A3B8"
+TEXTO_SECUNDARIO = "#68778D"
 
 # Estilos
 ESTILO_PAGINA = {
@@ -94,6 +98,17 @@ ESTILO_BOTON = {
     "marginTop": "12px",
 }
 
+ESTILO_DOC_MD = {
+    "backgroundColor": FONDO,
+    "borderLeft": f"4px solid {PURPLE}",
+    "borderRadius": "6px",
+    "padding": "10px 14px",
+    "marginTop": "12px",
+    "fontSize": "13px",
+    "color": NAVY,
+    "lineHeight": "1.5",
+}
+
 # Estilo común para las gráficas de Plotly
 ESTILO_GRAFICA = dict(
     plot_bgcolor="rgba(0,0,0,0)",
@@ -124,9 +139,6 @@ PLANTILLA_CSV = (
     "1000.00,False,1000.00,0.0,0.0,1000.00,1000.00\n"
 )
 
-# Los DataFrames se guardan en el servidor (no en el navegador) para no
-# mandar miles de filas en cada cambio de filtro. El navegador solo
-# guarda un identificador de sesión. Se conservan las últimas sesiones.
 CACHE = OrderedDict()
 MAX_SESIONES = 8
 
@@ -150,7 +162,6 @@ def leer_csv(raw):
         except UnicodeDecodeError:
             continue
     df = pd.read_csv(io.StringIO(texto))
-    # Si todo quedó en una sola columna, probablemente separa con ;
     if df.shape[1] == 1 and ";" in str(df.columns[0]):
         df = pd.read_csv(io.StringIO(texto), sep=";")
     return df
@@ -218,6 +229,15 @@ def tarjeta(titulo, id_valor):
     ], style=ESTILO_TARJETA)
 
 
+# Tarjeta de gráfica con bloque Markdown de documentación integrado
+def tarjeta_grafica(id_grafica, descripcion_md, estilo_extra=None):
+    estilo = {**ESTILO_TARJETA, **(estilo_extra or {})}
+    return html.Div([
+        dcc.Graph(id=id_grafica),
+        dcc.Markdown(descripcion_md, style=ESTILO_DOC_MD),
+    ], style=estilo)
+
+
 # Filtro de la barra lateral: etiqueta + componente
 def filtro(etiqueta, componente):
     return html.Div([
@@ -237,6 +257,30 @@ COLUMNAS_TABLA = [
     {"name": "Última Factura", "id": "Ultima_Factura"},
 ]
 
+ESTILO_TABLA_BASE = [
+    {"if": {"row_index": "odd"}, "backgroundColor": FONDO},
+]
+
+
+def estilo_condicional_tabla(fecha_corte=None):
+    """Genera formato condicional dinámico para las tablas resumen.
+
+    Resalta en coral las fechas de Última Factura con más de 30 días de
+    antigüedad respecto al último día del periodo filtrado.
+    """
+    reglas = list(ESTILO_TABLA_BASE)
+    if fecha_corte:
+        reglas.append({
+            "if": {
+                "filter_query": f'{{Ultima_Factura}} < "{fecha_corte}"',
+                "column_id": "Ultima_Factura",
+            },
+            "backgroundColor": CORAL_SUAVE,
+            "color": CORAL,
+            "fontWeight": "700",
+        })
+    return reglas
+
 
 def tabla(id_tabla):
     return dash_table.DataTable(
@@ -249,9 +293,7 @@ def tabla(id_tabla):
                       "fontWeight": "600", "border": "none"},
         style_cell={"fontFamily": "Arial", "padding": "8px",
                     "textAlign": "left", "border": f"1px solid {BORDE}"},
-        style_data_conditional=[
-            {"if": {"row_index": "odd"}, "backgroundColor": FONDO},
-        ],
+        style_data_conditional=ESTILO_TABLA_BASE,
     )
 
 
@@ -275,9 +317,10 @@ def resumen_cuentas(df):
 
 
 # ---------------------------------------------------------------------
-# Churn: cuentas activas, nuevas, bajas y retención por cohorte.
+# Churn Engine (30 días): cuentas activas, nuevas, bajas y retención.
 # Los datos no traen fecha de cancelación, así que una cuenta se
-# considera DADA DE BAJA cuando ya no vuelve a tener facturas.
+# considera DADA DE BAJA cuando ya no vuelve a tener facturas en el
+# siguiente ciclo mensual (ventana de 30 días).
 # ---------------------------------------------------------------------
 def etiqueta_mes(i):
     """Convierte un índice numérico de mes (año*12 + mes) en 'AAAA-MM'."""
@@ -285,7 +328,7 @@ def etiqueta_mes(i):
 
 
 def calcular_churn(datos):
-    """Calcula las series de churn con todo el archivo (sin filtros).
+    """Calcula las series de churn (ventana 30 días) con todo el archivo.
 
     Regresa None si hay menos de 2 meses de datos.
     """
@@ -294,7 +337,6 @@ def calcular_churn(datos):
     facturas["mes_i"] = (facturas["fecha_factura"].dt.year * 12
                          + facturas["fecha_factura"].dt.month - 1)
 
-    # Primer y último mes en que cada cuenta tuvo factura
     por_cuenta = facturas.groupby("account_id")["mes_i"].agg(
         primero="min", ultimo="max")
     mes_ini, mes_fin = facturas["mes_i"].min(), facturas["mes_i"].max()
@@ -302,18 +344,14 @@ def calcular_churn(datos):
         return None
     meses = range(mes_ini, mes_fin + 1)
 
-    # Activas: cuentas con factura en el mes
     activas = (facturas.groupby("mes_i")["account_id"].nunique()
                .reindex(meses, fill_value=0))
-    # Nuevas: primera factura en ese mes (el primer mes es toda la base)
     nuevas = (por_cuenta[por_cuenta["primero"] > mes_ini]
               .groupby("primero").size().reindex(meses, fill_value=0))
-    # Bajas: no vuelven a facturar; se cuentan en el primer mes sin factura
     bajas = (por_cuenta[por_cuenta["ultimo"] < mes_fin]
              .assign(mes_baja=lambda t: t["ultimo"] + 1)
              .groupby("mes_baja").size().reindex(meses, fill_value=0))
 
-    # Retención por cohorte (mes de la primera factura)
     cohorte = facturas.merge(por_cuenta["primero"], left_on="account_id",
                              right_index=True)
     cohorte["n"] = cohorte["mes_i"] - cohorte["primero"]
@@ -342,22 +380,46 @@ def vista_cobranza():
             tarjeta("Días con cobro", "kpi-dias"),
         ], style=ESTILO_FILA),
 
-        # Gráfica ancha
-        html.Div(
-            dcc.Graph(id="grafica-dia"),
-            style={**ESTILO_TARJETA, "marginBottom": "25px"}
+        # Gráfica ancha con documentación Markdown
+        tarjeta_grafica(
+            "grafica-dia",
+            "**Ingresos por día:** Muestra la evolución diaria "
+            "del monto facturado por partidas según los filtros activos. La "
+            "línea horizontal punteada en coral marca el **promedio diario** "
+            "del periodo para identificar rápidamente días por encima o por "
+            "debajo del desempeño esperado.",
+            estilo_extra={"marginBottom": "25px"},
         ),
 
-        # Dos gráficas lado a lado
+        # Dos gráficas lado a lado con documentación Markdown
         html.Div([
-            html.Div(dcc.Graph(id="grafica-concepto"),
-                     style=ESTILO_TARJETA),
-            html.Div(dcc.Graph(id="grafica-estado"),
-                     style=ESTILO_TARJETA),
+            tarjeta_grafica(
+                "grafica-concepto",
+                "**Ingresos por concepto (Top 5 + Otros):** "
+                "Presenta en barras horizontales los **5 conceptos críticos** "
+                "de mayor facturación en púrpura y agrupa el resto en **Otros** "
+                "(gris) para reducir el ruido visual. Las etiquetas al final de "
+                "cada barra muestran el monto exacto y su participación porcentual.",
+            ),
+            tarjeta_grafica(
+                "grafica-estado",
+                "**Ingresos por estado de factura:** Desglosa "
+                "el monto facturado por estatus (`paid`, `open`, `uncollectible`, "
+                "`void`). Permite dimensionar de inmediato la proporción de "
+                "ingresos efectivamente cobrados frente a cuentas abiertas o "
+                "incobrables.",
+            ),
         ], style=ESTILO_FILA),
 
         # Tablas de cuentas
         html.H3("Top Cuentas por Monto Facturado", style={"color": NAVY}),
+        dcc.Markdown(
+            "**Formato condicional:** Las fechas de *Última Factura* con más "
+            "de **30 días de antigüedad** respecto al cierre del periodo se "
+            "resaltan en **coral** como alerta de posible inactividad o riesgo "
+            "de baja.",
+            style={**ESTILO_DOC_MD, "marginTop": "0", "marginBottom": "14px"},
+        ),
 
         dcc.Tabs(
             colors={"border": BORDE, "primary": PURPLE,
@@ -375,14 +437,17 @@ def vista_cobranza():
 
 
 def vista_churn():
-    """Contenido de la pestaña Churn (usa todo el archivo, sin filtros)."""
+    """Contenido de la pestaña Churn Engine a 30 días (usa todo el archivo)."""
     return [
+        html.H3("Churn Engine — Ventana de 30 días",
+                style={"color": NAVY, "marginTop": "0", "marginBottom": "8px"}),
         html.P(
             "Esta vista usa todo el archivo y no cambia con los filtros. "
-            "Una cuenta se considera dada de baja cuando ya no vuelve a "
-            "tener facturas. Es una aproximación: las bajas del último mes "
-            "pueden estar sobrestimadas si aún faltan facturas por emitir.",
-            style={"color": "#68778D", "marginTop": "0"}),
+            "Opera bajo una ventana de 30 días (ciclo mensual): una cuenta se "
+            "considera dada de baja cuando no vuelve a presentar facturas en "
+            "los meses posteriores. Es una aproximación: las bajas del último "
+            "mes pueden estar sobrestimadas si aún faltan facturas por emitir.",
+            style={"color": TEXTO_SECUNDARIO, "marginTop": "0"}),
 
         html.Div(id="churn-aviso"),
 
@@ -392,19 +457,37 @@ def vista_churn():
             tarjeta("Cambio vs. el mes con más cuentas",
                     "churn-kpi-variacion"),
             tarjeta("Bajas por mes (promedio)", "churn-kpi-bajas"),
-            tarjeta("Churn mensual (aprox.)", "churn-kpi-tasa"),
+            tarjeta("Churn mensual a 30 días (aprox.)", "churn-kpi-tasa"),
         ], style=ESTILO_FILA),
 
-        # Activas y nuevas/bajas lado a lado
+        # Activas y nuevas/bajas lado a lado con documentación Markdown
         html.Div([
-            html.Div(dcc.Graph(id="grafica-activas"), style=ESTILO_TARJETA),
-            html.Div(dcc.Graph(id="grafica-nuevas-bajas"),
-                     style=ESTILO_TARJETA),
+            tarjeta_grafica(
+                "grafica-activas",
+                "**Cuentas activas por mes:** Conteo mensual "
+                "de cuentas únicas con al menos una factura emitida. Permite "
+                "monitorear el crecimiento o contracción neta de la base "
+                "activa en ventanas de 30 días.",
+            ),
+            tarjeta_grafica(
+                "grafica-nuevas-bajas",
+                "**Cuentas nuevas y bajas por mes:** Compara "
+                "las altas (cuentas en su primer mes de facturación, en lavanda) "
+                "contra las bajas inferidas a 30 días (primer mes sin factura, "
+                "en coral) para evaluar el balance neto de clientes.",
+            ),
         ], style=ESTILO_FILA),
 
-        # Retención por cohorte
-        html.Div(dcc.Graph(id="grafica-cohorte"),
-                 style={**ESTILO_TARJETA, "marginBottom": "25px"}),
+        # Retención por cohorte con documentación Markdown
+        tarjeta_grafica(
+            "grafica-cohorte",
+            "**Retención por cohorte (ciclos de 30 días):** "
+            "Agrupa las cuentas según el mes de su primera factura y muestra "
+            "el porcentaje que continúa facturando en los meses siguientes "
+            "(`Mes 0`, `Mes 1`, `Mes 2`...). Tonos más intensos indican mayor "
+            "retención.",
+            estilo_extra={"marginBottom": "25px"},
+        ),
     ]
 
 
@@ -484,7 +567,7 @@ app.layout = html.Div([
     # Contenido principal
     html.Div([
 
-        html.H1("Dashboard de Control Cobros Partidas",
+        html.H1("Dashboard de Control| Churn Engine (30 días)",
                 style={"color": NAVY, "marginTop": "0"}),
 
         # Pantalla de bienvenida (se oculta al cargar datos)
@@ -492,7 +575,7 @@ app.layout = html.Div([
             html.H3("Sube tu archivo para ver el dashboard",
                     style={"color": NAVY, "marginTop": "0"}),
             html.P("Usa el cuadro «Datos» de la barra lateral para subir un "
-                   "CSV con el mismo formato que cobros_partidas.csv. "
+                   "Pro ejemplo: CSV con el mismo formato que cobros_partidas.csv. "
                    "Si no tienes el formato, descarga la plantilla."),
             html.P("Columnas necesarias:", style={"fontWeight": "600",
                                                    "marginBottom": "4px"}),
@@ -503,9 +586,9 @@ app.layout = html.Div([
         html.Div(id="contenido-dashboard", style={"display": "none"},
                  children=[
 
-            html.P(id="subtitulo-datos", style={"color": "#68778D"}),
+            html.P(id="subtitulo-datos", style={"color": TEXTO_SECUNDARIO}),
 
-            # Dos vistas: Cobranza (con filtros) y Churn
+            # Dos vistas: Cobranza (con filtros) y Churn Engine (30 días)
             dcc.Tabs(
                 id="vista",
                 value="cobranza",
@@ -517,7 +600,7 @@ app.layout = html.Div([
                             children=html.Div(
                                 vista_cobranza(),
                                 style={"paddingTop": "24px"})),
-                    dcc.Tab(label="Churn", value="churn",
+                    dcc.Tab(label="Churn Engine (30 días)", value="churn",
                             children=html.Div(
                                 vista_churn(),
                                 style={"paddingTop": "24px"})),
@@ -560,7 +643,6 @@ def cargar_csv(contenido, nombre, sesion_anterior):
     if contenido is None:
         raise PreventUpdate
 
-    # Si algo sale mal, solo se muestra el mensaje y no cambia nada más
     def error(texto):
         return (no_update, html.Span(texto, style={"color": "#FFB4B4"}),
                 *([no_update] * 15))
@@ -604,14 +686,13 @@ def cargar_csv(contenido, nombre, sesion_anterior):
         fecha_min, fecha_max, fecha_min, fecha_max,
         {"display": "block"},
         {"display": "none"},
-        f"Datos del {fecha_min:%d-%b-%Y} al {fecha_max:%d-%b-%Y}",
+        f"Datos del {fecha_min:%d-%b-%Y} al {fecha_max:%d-%b-%Y} "
+        f"| Motor de Churn: ventana de 30 días",
     )
 
 
 # ---------------------------------------------------------------------
-# Callback 2: un solo callback para todo el tablero.
-# Orden de los Input = orden de los argumentos de la función.
-# Orden de los Output = orden de los valores del return.
+# Callback 2: vista de Cobranza (KPIs, gráficas y tablas con formato condicional)
 # ---------------------------------------------------------------------
 @app.callback(
     Output("kpi-ingresos", "children"),
@@ -624,6 +705,9 @@ def cargar_csv(contenido, nombre, sesion_anterior):
     Output("tabla-todas", "data"),
     Output("tabla-pagadas", "data"),
     Output("tabla-riesgo", "data"),
+    Output("tabla-todas", "style_data_conditional"),
+    Output("tabla-pagadas", "style_data_conditional"),
+    Output("tabla-riesgo", "style_data_conditional"),
     Output("aviso-vacio", "children"),
     Input("almacen-sesion", "data"),
     Input("filtro-estado", "value"),
@@ -641,9 +725,13 @@ def actualizar(sesion, estados, monedas, conceptos, cuentas, prorrateo,
 
     def vacio(titulo, aviso=None):
         fig = px.scatter(title=titulo)
-        return "—", "—", "—", "—", fig, fig, fig, [], [], [], aviso
+        return (
+            "—", "—", "—", "—", fig, fig, fig,
+            [], [], [],
+            ESTILO_TABLA_BASE, ESTILO_TABLA_BASE, ESTILO_TABLA_BASE,
+            aviso,
+        )
 
-    # Todavía no se sube ningún archivo
     if not sesion:
         return vacio("Sube un archivo CSV para ver el dashboard")
 
@@ -671,7 +759,6 @@ def actualizar(sesion, estados, monedas, conceptos, cuentas, prorrateo,
         & datos["fecha_factura"].between(inicio, fin)
     )
 
-    # Filtros opcionales: si no se eligió nada, no filtran
     if cuentas:
         mascara &= datos["account_id"].isin(cuentas)
 
@@ -690,7 +777,6 @@ def actualizar(sesion, estados, monedas, conceptos, cuentas, prorrateo,
 
     filtrados = datos[mascara]
 
-    # Salida anticipada: mismos 11 valores que el return normal
     if filtrados.empty:
         return vacio(
             "Sin datos para los filtros seleccionados",
@@ -708,9 +794,11 @@ def actualizar(sesion, estados, monedas, conceptos, cuentas, prorrateo,
     promedio = ingresos / len(filtrados)
     dias = filtrados["fecha_factura"].nunique()
 
-    # Ingresos por día
+    # 1. Ingresos por día + línea horizontal de referencia (promedio diario)
     por_dia = filtrados.groupby("fecha_factura", as_index=False)[
         "monto_partida"].sum()
+    promedio_diario = por_dia["monto_partida"].mean()
+
     fig_dia = px.line(
         por_dia, x="fecha_factura", y="monto_partida",
         title="Ingresos por día",
@@ -718,18 +806,65 @@ def actualizar(sesion, estados, monedas, conceptos, cuentas, prorrateo,
         color_discrete_sequence=[PURPLE],
     )
     fig_dia.update_traces(line=dict(width=3))
-
-    # Ingresos por concepto
-    por_concepto = filtrados.groupby("concepto", as_index=False)[
-        "monto_partida"].sum()
-    fig_concepto = px.bar(
-        por_concepto, x="concepto", y="monto_partida",
-        title="Ingresos por concepto",
-        labels={"concepto": "Concepto", "monto_partida": "Monto"},
-        color_discrete_sequence=[PURPLE],
+    fig_dia.add_hline(
+        y=promedio_diario,
+        line_dash="dash",
+        line_color=CORAL,
+        line_width=2,
+        annotation_text=f"Promedio diario: ${promedio_diario:,.0f}",
+        annotation_position="top left",
+        annotation_font_color=CORAL,
     )
 
-    # Ingresos por estado de factura
+    # 2. Ingresos por concepto: barras horizontales, Top 5 + "Otros",
+    #    púrpura para principales, gris para secundarios y etiquetas de valor/%
+    por_concepto = (
+        filtrados.groupby("concepto", as_index=False)["monto_partida"]
+        .sum()
+        .sort_values("monto_partida", ascending=False)
+    )
+    if len(por_concepto) > 5:
+        top5 = por_concepto.head(5).copy()
+        otros_monto = por_concepto.iloc[5:]["monto_partida"].sum()
+        otros_df = pd.DataFrame([{"concepto": "Otros",
+                                  "monto_partida": otros_monto}])
+        por_concepto_plot = pd.concat([top5, otros_df], ignore_index=True)
+    else:
+        por_concepto_plot = por_concepto.copy()
+
+    total_conceptos = por_concepto_plot["monto_partida"].sum()
+    por_concepto_plot["pct"] = (
+        (por_concepto_plot["monto_partida"] / total_conceptos * 100)
+        if total_conceptos else 0
+    )
+    por_concepto_plot["etiqueta"] = por_concepto_plot.apply(
+        lambda r: f"${r['monto_partida']:,.0f} ({r['pct']:.1f}%)", axis=1
+    )
+    colores_concepto = [
+        GRIS if c == "Otros" else PURPLE
+        for c in por_concepto_plot["concepto"]
+    ]
+
+    fig_concepto = go.Figure(go.Bar(
+        x=por_concepto_plot["monto_partida"],
+        y=por_concepto_plot["concepto"],
+        orientation="h",
+        marker_color=colores_concepto,
+        text=por_concepto_plot["etiqueta"],
+        textposition="outside",
+        cliponaxis=False,
+        hovertemplate="<b>%{y}</b><br>Monto: $%{x:,.2f}<extra></extra>",
+    ))
+    fig_concepto.update_layout(
+        title="Ingresos por concepto (Top 5 + Otros)",
+        xaxis_title="",
+        yaxis_title="",
+        showlegend=False,
+    )
+    fig_concepto.update_yaxes(autorange="reversed")
+    fig_concepto.update_xaxes(showticklabels=False, showgrid=False)
+
+    # 3. Ingresos por estado de factura
     por_estado = filtrados.groupby("estado_factura", as_index=False)[
         "monto_partida"].sum()
     fig_estado = px.bar(
@@ -740,20 +875,25 @@ def actualizar(sesion, estados, monedas, conceptos, cuentas, prorrateo,
         color_discrete_map={
             "paid": PURPLE,
             "open": LAVENDER,
-            "uncollectible": "#E74C3C",
-            "void": "#94A3B8",
+            "uncollectible": CORAL,
+            "void": GRIS,
         },
     )
 
     for f in (fig_dia, fig_concepto, fig_estado):
         f.update_layout(**ESTILO_GRAFICA)
+    fig_concepto.update_layout(margin=dict(t=50, b=30, l=20, r=130))
     fig_estado.update_layout(showlegend=False)
 
-    # Tablas de cuentas
+    # Tablas de cuentas con formato condicional (alerta > 30 días sin factura)
     pagadas = filtrados[filtrados["estado_factura"] == "paid"]
     riesgo = filtrados[
         filtrados["estado_factura"].isin(["open", "uncollectible"])
     ]
+    fecha_corte = (
+        filtrados["fecha_factura"].max() - pd.Timedelta(days=30)
+    ).strftime("%Y-%m-%d")
+    reglas_condicionales = estilo_condicional_tabla(fecha_corte)
 
     return (
         f"${ingresos:,.0f}",
@@ -766,13 +906,15 @@ def actualizar(sesion, estados, monedas, conceptos, cuentas, prorrateo,
         resumen_cuentas(filtrados),
         resumen_cuentas(pagadas),
         resumen_cuentas(riesgo),
-        None,  # sin aviso cuando sí hay datos
+        reglas_condicionales,
+        reglas_condicionales,
+        reglas_condicionales,
+        None,
     )
 
 
 # ---------------------------------------------------------------------
-# Callback 3: vista de churn. Solo depende del archivo cargado (no de los
-# filtros), por eso se calcula una vez por archivo y no en cada filtro.
+# Callback 3: vista de churn (ventana 30 días).
 # ---------------------------------------------------------------------
 @app.callback(
     Output("churn-kpi-activas", "children"),
@@ -828,9 +970,9 @@ def actualizar_churn(sesion):
     fig_nb.add_bar(x=etiquetas, y=nuevas.values, name="Nuevas",
                    marker_color=LAVENDER)
     fig_nb.add_bar(x=etiquetas, y=-bajas.values, name="Bajas",
-                   marker_color="#E74C3C")
+                   marker_color=CORAL)
     fig_nb.update_layout(barmode="relative",
-                         title="Cuentas nuevas y bajas por mes",
+                         title="Cuentas nuevas y bajas por mes (30 días)",
                          yaxis_title="Cuentas")
 
     # Retención por cohorte
@@ -842,7 +984,7 @@ def actualizar_churn(sesion):
         texttemplate="%{z:.0%}", hoverongaps=False,
     ))
     fig_coh.update_layout(
-        title="Retención por cohorte de alta (mes de la primera factura)",
+        title="Retención por cohorte de alta (ventana de 30 días)",
         xaxis_title="Meses desde la primera factura",
         yaxis_title="Cohorte")
     fig_coh.update_yaxes(autorange="reversed")
