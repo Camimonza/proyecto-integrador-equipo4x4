@@ -24,6 +24,9 @@ FONDO = "#F8F7FC"
 BORDE = "#E6E0FA"
 BLANCO = "#FFFFFF"
 ROJO = "#E74C3C"
+CORAL_SUAVE = "#FDECEA"
+GRIS = "#94A3B8"
+TEXTO_SECUNDARIO = "#68778D"
 VERDE = "#10B981"
 AMBAR = "#F59E0B"
 
@@ -147,6 +150,17 @@ ESTILO_BOTON = {
     "cursor": "pointer",
     "width": "100%",
     "marginTop": "12px",
+}
+
+ESTILO_DOC_MD = {
+    "backgroundColor": FONDO,
+    "borderLeft": f"4px solid {PURPLE}",
+    "borderRadius": "6px",
+    "padding": "10px 14px",
+    "marginTop": "12px",
+    "fontSize": "13px",
+    "color": NAVY,
+    "lineHeight": "1.5",
 }
 
 ESTILO_GRAFICA = dict(
@@ -295,6 +309,41 @@ DF_IMPORTANCIA = extraer_importancia_modelo()
 # ---------------------------------------------------------------------
 # Ingeniería de características (para contraste histórico o CSV nuevo)
 # ---------------------------------------------------------------------
+
+import traceback
+
+
+def predecir_prob(df_in, fallback=None):
+    """Predice prob. de churn con mod30 alineando columnas al pipeline.
+    Si algo falla, imprime el traceback en la terminal y usa un fallback."""
+    try:
+        pipe = ARTEFACTO_MODELO["pipeline"]
+        cols_num = list(ARTEFACTO_MODELO.get("cols_num", []))
+        cols_cat = list(ARTEFACTO_MODELO.get("cols_cat", []))
+        X = df_in.copy()
+        for c in cols_num:
+            if c not in X.columns:
+                X[c] = 0
+            X[c] = pd.to_numeric(X[c], errors="coerce").fillna(0)
+        for c in cols_cat:
+            if c not in X.columns:
+                X[c] = "desconocido"
+            X[c] = X[c].astype(str)
+        cols = cols_num + cols_cat
+        if hasattr(pipe, "feature_names_in_"):
+            cols = list(pipe.feature_names_in_)
+            for c in cols:
+                if c not in X.columns:
+                    X[c] = 0
+        return pipe.predict_proba(X[cols])[:, 1]
+    except Exception:
+        print("\n[ERROR predecir_prob] Revisa columnas del modelo vs. datos:")
+        traceback.print_exc()
+        if fallback is not None:
+            return fallback
+        raise
+
+
 def construir_base_corte_desde_partidas(df):
     """Construye la base cuenta-corte desde el CSV de partidas y aplica mod30."""
     facturas = (
@@ -356,15 +405,10 @@ def construir_base_corte_desde_partidas(df):
 
     base = pd.concat(registros, ignore_index=True)
 
+    score = 1 / (1 + np.exp(-(0.06 * (base["dias_desde_ultimo_pago"] - 25) - 0.15 * base["pagos_prev"])))
     if ARTEFACTO_MODELO is not None:
-        pipe = ARTEFACTO_MODELO["pipeline"]
-        cols = ARTEFACTO_MODELO["cols_num"] + ARTEFACTO_MODELO["cols_cat"]
-        for c in cols:
-            if c not in base.columns:
-                base[c] = 0 if c in ARTEFACTO_MODELO["cols_num"] else "desconocido"
-        base["prob_churn_30d"] = pipe.predict_proba(base[cols])[:, 1]
+        base["prob_churn_30d"] = predecir_prob(base, fallback=score.values)
     else:
-        score = 1 / (1 + np.exp(-(0.06 * (base["dias_desde_ultimo_pago"] - 25) - 0.15 * base["pagos_prev"])))
         base["prob_churn_30d"] = score
 
     return base
@@ -396,6 +440,15 @@ def tarjeta(titulo, id_valor, subtitulo=None):
     if subtitulo:
         elementos.append(html.P(subtitulo, style={"fontSize": "12px", "color": "#68778D", "margin": "4px 0 0 0"}))
     return html.Div(elementos, style=ESTILO_TARJETA)
+
+
+def tarjeta_grafica(id_grafica, descripcion_md, estilo_extra=None):
+    """Tarjeta con gráfica + bloque Markdown de documentación."""
+    estilo = {**ESTILO_TARJETA, **(estilo_extra or {})}
+    return html.Div([
+        dcc.Graph(id=id_grafica),
+        dcc.Markdown(descripcion_md, style=ESTILO_DOC_MD),
+    ], style=estilo)
 
 
 def filtro(etiqueta, componente):
@@ -432,7 +485,34 @@ COLUMNAS_TABLA_ML = [
 ]
 
 
-def tabla(id_tabla, columnas=COLUMNAS_TABLA):
+ESTILO_TABLA_BASE = [
+    {"if": {"row_index": "odd"}, "backgroundColor": FONDO},
+]
+
+ESTILO_TABLA_RIESGO = ESTILO_TABLA_BASE + [
+    {"if": {"filter_query": '{nivel_riesgo} = "Alto"'},
+     "backgroundColor": "#FEE2E2", "color": "#991B1B", "fontWeight": "600"},
+    {"if": {"filter_query": '{nivel_riesgo} = "Medio"'},
+     "backgroundColor": "#FEF3C7", "color": "#92400E"},
+]
+
+
+def estilo_condicional_tabla(fecha_corte=None):
+    """Resalta en coral las 'Última Factura' con > 30 días de antigüedad
+    respecto al último día del periodo filtrado."""
+    reglas = list(ESTILO_TABLA_BASE)
+    if fecha_corte:
+        reglas.append({
+            "if": {"filter_query": f'{{Ultima_Factura}} < "{fecha_corte}"',
+                   "column_id": "Ultima_Factura"},
+            "backgroundColor": CORAL_SUAVE,
+            "color": ROJO,
+            "fontWeight": "700",
+        })
+    return reglas
+
+
+def tabla(id_tabla, columnas=COLUMNAS_TABLA, reglas=None):
     return dash_table.DataTable(
         id=id_tabla,
         columns=columnas,
@@ -444,13 +524,7 @@ def tabla(id_tabla, columnas=COLUMNAS_TABLA):
                       "fontWeight": "600", "border": "none"},
         style_cell={"fontFamily": "Arial", "padding": "8px", "fontSize": "13px",
                     "textAlign": "left", "border": f"1px solid {BORDE}"},
-        style_data_conditional=[
-            {"if": {"row_index": "odd"}, "backgroundColor": FONDO},
-            {"if": {"filter_query": '{nivel_riesgo} = "Alto"'},
-             "backgroundColor": "#FEE2E2", "color": "#991B1B", "fontWeight": "600"},
-            {"if": {"filter_query": '{nivel_riesgo} = "Medio"'},
-             "backgroundColor": "#FEF3C7", "color": "#92400E"},
-        ],
+        style_data_conditional=reglas if reglas is not None else ESTILO_TABLA_BASE,
     )
 
 
@@ -512,14 +586,38 @@ def vista_cobranza():
             tarjeta("Días con cobro", "kpi-dias"),
         ], style=ESTILO_FILA),
 
-        html.Div(dcc.Graph(id="grafica-dia"), style={**ESTILO_TARJETA, "marginBottom": "25px"}),
+        tarjeta_grafica(
+            "grafica-dia",
+            "**Ingresos por día:** Muestra la evolución diaria del monto facturado "
+            "por partidas según los filtros activos. La línea horizontal punteada en "
+            "rojo marca el **promedio diario** del periodo para identificar rápidamente "
+            "días por encima o por debajo del desempeño esperado.",
+            estilo_extra={"marginBottom": "25px"},
+        ),
 
         html.Div([
-            html.Div(dcc.Graph(id="grafica-concepto"), style=ESTILO_TARJETA),
-            html.Div(dcc.Graph(id="grafica-estado"), style=ESTILO_TARJETA),
+            tarjeta_grafica(
+                "grafica-concepto",
+                "**Ingresos por concepto (Top 5 + Otros):** Presenta en barras horizontales "
+                "los **5 conceptos de mayor facturación** en púrpura y agrupa el resto en "
+                "**Otros** (gris) para reducir el ruido visual. Las etiquetas muestran el "
+                "monto exacto y su participación porcentual.",
+            ),
+            tarjeta_grafica(
+                "grafica-estado",
+                "**Ingresos por estado de factura:** Desglosa el monto facturado por "
+                "estatus (`paid`, `open`, `uncollectible`, `void`). Permite dimensionar "
+                "la proporción de ingresos cobrados frente a cuentas abiertas o incobrables.",
+            ),
         ], style=ESTILO_FILA),
 
         html.H3("Top Cuentas por Monto Facturado", style={"color": NAVY}),
+        dcc.Markdown(
+            "**Formato condicional:** Las fechas de *Última Factura* con más de "
+            "**30 días de antigüedad** respecto al cierre del periodo se resaltan en "
+            "**rojo** como alerta de posible inactividad o riesgo de baja.",
+            style={**ESTILO_DOC_MD, "marginTop": "0", "marginBottom": "14px"},
+        ),
         dcc.Tabs(
             colors={"border": BORDE, "primary": PURPLE, "background": FONDO},
             children=[
@@ -533,24 +631,46 @@ def vista_cobranza():
 
 def vista_churn():
     return [
+        html.H3("Churn Engine — Ventana de 30 días",
+                style={"color": NAVY, "marginTop": "0", "marginBottom": "8px"}),
         html.P(
-            "Esta vista usa todo el archivo y no cambia con los filtros. "
-            "Una cuenta se considera dada de baja cuando ya no vuelve a tener facturas.",
-            style={"color": "#68778D", "marginTop": "0"}),
+            "Esta vista usa todo el archivo y no cambia con los filtros. Opera bajo una "
+            "ventana de 30 días (ciclo mensual): una cuenta se considera dada de baja "
+            "cuando no vuelve a presentar facturas en los meses posteriores. Es una "
+            "aproximación: las bajas del último mes pueden estar sobrestimadas si aún "
+            "faltan facturas por emitir.",
+            style={"color": TEXTO_SECUNDARIO, "marginTop": "0"}),
         html.Div(id="churn-aviso"),
         html.Div([
             tarjeta("Cuentas activas (último mes)", "churn-kpi-activas"),
             tarjeta("Cambio vs. el mes con más cuentas", "churn-kpi-variacion"),
             tarjeta("Bajas por mes (promedio)", "churn-kpi-bajas"),
-            tarjeta("Churn mensual (aprox.)", "churn-kpi-tasa"),
+            tarjeta("Churn mensual a 30 días (aprox.)", "churn-kpi-tasa"),
         ], style=ESTILO_FILA),
 
         html.Div([
-            html.Div(dcc.Graph(id="grafica-activas"), style=ESTILO_TARJETA),
-            html.Div(dcc.Graph(id="grafica-nuevas-bajas"), style=ESTILO_TARJETA),
+            tarjeta_grafica(
+                "grafica-activas",
+                "**Cuentas activas por mes:** Conteo mensual de cuentas únicas con al "
+                "menos una factura emitida. Permite monitorear el crecimiento o "
+                "contracción neta de la base activa en ventanas de 30 días.",
+            ),
+            tarjeta_grafica(
+                "grafica-nuevas-bajas",
+                "**Cuentas nuevas y bajas por mes:** Compara las altas (primer mes de "
+                "facturación, en lavanda) contra las bajas inferidas a 30 días (primer "
+                "mes sin factura, en rojo) para evaluar el balance neto de clientes.",
+            ),
         ], style=ESTILO_FILA),
 
-        html.Div(dcc.Graph(id="grafica-cohorte"), style={**ESTILO_TARJETA, "marginBottom": "25px"}),
+        tarjeta_grafica(
+            "grafica-cohorte",
+            "**Retención por cohorte (ciclos de 30 días):** Agrupa las cuentas según el "
+            "mes de su primera factura y muestra el porcentaje que continúa facturando "
+            "en los meses siguientes (`Mes 0`, `Mes 1`, `Mes 2`...). Tonos más intensos "
+            "indican mayor retención.",
+            estilo_extra={"marginBottom": "25px"},
+        ),
     ]
 
 
@@ -690,7 +810,7 @@ def vista_prediccion():
 
         # Sección 3: Tabla Prioritaria Top-K
         html.H3(id="titulo-tabla-ml", children="Lista Prioritaria de Cuentas en Riesgo (30 días)", style={"color": NAVY}),
-        tabla("tabla-riesgo-ml", COLUMNAS_TABLA_ML),
+        tabla("tabla-riesgo-ml", COLUMNAS_TABLA_ML, reglas=ESTILO_TABLA_RIESGO),
 
         # Sección 4: Metodología, Alcance y Limitaciones (requisito de rúbrica)
         html.Div([
@@ -894,6 +1014,9 @@ def cargar_csv(contenido, nombre, sesion_anterior):
     Output("tabla-todas", "data"),
     Output("tabla-pagadas", "data"),
     Output("tabla-riesgo", "data"),
+    Output("tabla-todas", "style_data_conditional"),
+    Output("tabla-pagadas", "style_data_conditional"),
+    Output("tabla-riesgo", "style_data_conditional"),
     Output("aviso-vacio", "children"),
     Input("almacen-sesion", "data"),
     Input("filtro-estado", "value"),
@@ -911,7 +1034,8 @@ def actualizar(sesion, estados, monedas, conceptos, cuentas, prorrateo,
 
     def vacio(titulo, aviso=None):
         fig = px.scatter(title=titulo)
-        return "—", "—", "—", "—", fig, fig, fig, [], [], [], aviso
+        return ("—", "—", "—", "—", fig, fig, fig, [], [], [],
+                ESTILO_TABLA_BASE, ESTILO_TABLA_BASE, ESTILO_TABLA_BASE, aviso)
 
     if not sesion:
         return vacio("Sube un archivo CSV para ver el dashboard")
@@ -957,33 +1081,69 @@ def actualizar(sesion, estados, monedas, conceptos, cuentas, prorrateo,
     promedio = ingresos / len(filtrados)
     dias = filtrados["fecha_factura"].nunique()
 
+    # 1. Ingresos por día + línea roja del promedio diario
     por_dia = filtrados.groupby("fecha_factura", as_index=False)["monto_partida"].sum()
+    promedio_diario = por_dia["monto_partida"].mean()
     fig_dia = px.line(por_dia, x="fecha_factura", y="monto_partida", title="Ingresos por día",
                       labels={"fecha_factura": "Fecha", "monto_partida": "Monto"},
                       color_discrete_sequence=[PURPLE])
     fig_dia.update_traces(line=dict(width=3))
+    fig_dia.add_hline(
+        y=promedio_diario, line_dash="dash", line_color=ROJO, line_width=2,
+        annotation_text=f"Promedio diario: ${promedio_diario:,.0f}",
+        annotation_position="top left", annotation_font_color=ROJO,
+    )
 
-    por_concepto = filtrados.groupby("concepto", as_index=False)["monto_partida"].sum()
-    fig_concepto = px.bar(por_concepto, x="concepto", y="monto_partida", title="Ingresos por concepto",
-                          labels={"concepto": "Concepto", "monto_partida": "Monto"},
-                          color_discrete_sequence=[PURPLE])
+    # 2. Ingresos por concepto: Top 5 + Otros (barras horizontales con etiquetas)
+    por_concepto = (filtrados.groupby("concepto", as_index=False)["monto_partida"].sum()
+                    .sort_values("monto_partida", ascending=False))
+    if len(por_concepto) > 5:
+        otros = pd.DataFrame([{"concepto": "Otros",
+                               "monto_partida": por_concepto.iloc[5:]["monto_partida"].sum()}])
+        por_concepto_plot = pd.concat([por_concepto.head(5), otros], ignore_index=True)
+    else:
+        por_concepto_plot = por_concepto.copy()
+    total_conceptos = por_concepto_plot["monto_partida"].sum()
+    por_concepto_plot["pct"] = (por_concepto_plot["monto_partida"] / total_conceptos * 100
+                                if total_conceptos else 0)
+    por_concepto_plot["etiqueta"] = por_concepto_plot.apply(
+        lambda r: f"${r['monto_partida']:,.0f} ({r['pct']:.1f}%)", axis=1)
+    fig_concepto = go.Figure(go.Bar(
+        x=por_concepto_plot["monto_partida"], y=por_concepto_plot["concepto"],
+        orientation="h",
+        marker_color=[GRIS if c == "Otros" else PURPLE for c in por_concepto_plot["concepto"]],
+        text=por_concepto_plot["etiqueta"], textposition="outside", cliponaxis=False,
+        hovertemplate="<b>%{y}</b><br>Monto: $%{x:,.2f}<extra></extra>",
+    ))
+    fig_concepto.update_layout(title="Ingresos por concepto (Top 5 + Otros)",
+                               xaxis_title="", yaxis_title="", showlegend=False)
+    fig_concepto.update_yaxes(autorange="reversed")
+    fig_concepto.update_xaxes(showticklabels=False, showgrid=False)
 
+    # 3. Ingresos por estado de factura
     por_estado = filtrados.groupby("estado_factura", as_index=False)["monto_partida"].sum()
-    fig_estado = px.bar(por_estado, x="estado_factura", y="monto_partida", title="Ingresos por estado",
+    fig_estado = px.bar(por_estado, x="estado_factura", y="monto_partida",
+                        title="Ingresos por estado de factura",
+                        labels={"estado_factura": "Estado", "monto_partida": "Monto"},
                         color="estado_factura",
-                        color_discrete_map={"paid": PURPLE, "open": LAVENDER, "uncollectible": ROJO, "void": "#94A3B8"})
+                        color_discrete_map={"paid": PURPLE, "open": LAVENDER,
+                                            "uncollectible": ROJO, "void": GRIS})
 
     for f in (fig_dia, fig_concepto, fig_estado):
         f.update_layout(**ESTILO_GRAFICA)
+    fig_concepto.update_layout(margin=dict(t=50, b=30, l=20, r=130))
     fig_estado.update_layout(showlegend=False)
 
     pagadas = filtrados[filtrados["estado_factura"] == "paid"]
     riesgo = filtrados[filtrados["estado_factura"].isin(["open", "uncollectible"])]
+    fecha_corte = (filtrados["fecha_factura"].max() - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
+    reglas_condicionales = estilo_condicional_tabla(fecha_corte)
 
     return (
         f"${ingresos:,.0f}", f"{cantidad:,}", f"${promedio:,.0f}", f"{dias}",
         fig_dia, fig_concepto, fig_estado,
         resumen_cuentas(filtrados), resumen_cuentas(pagadas), resumen_cuentas(riesgo),
+        reglas_condicionales, reglas_condicionales, reglas_condicionales,
         None,
     )
 
@@ -1025,13 +1185,13 @@ def actualizar_churn(sesion):
     tasa = (bajas.iloc[1:].values / activas.iloc[:-1].values).mean()
 
     fig_activas = px.line(x=etiquetas, y=activas.values, markers=True, title="Cuentas activas por mes",
-                          labels={"x": "Mes", "y": "Cuentas"}, color_discrete_sequence=[PURPLE])
+                          labels={"x": "Mes", "y": "Cuentas con factura"}, color_discrete_sequence=[PURPLE])
     fig_activas.update_traces(line=dict(width=3))
 
     fig_nb = go.Figure()
     fig_nb.add_bar(x=etiquetas, y=nuevas.values, name="Nuevas", marker_color=LAVENDER)
     fig_nb.add_bar(x=etiquetas, y=-bajas.values, name="Bajas", marker_color=ROJO)
-    fig_nb.update_layout(barmode="relative", title="Cuentas nuevas y bajas por mes", yaxis_title="Cuentas")
+    fig_nb.update_layout(barmode="relative", title="Cuentas nuevas y bajas por mes (30 días)", yaxis_title="Cuentas")
 
     fig_coh = go.Figure(go.Heatmap(
         z=retencion.values,
@@ -1040,7 +1200,7 @@ def actualizar_churn(sesion):
         colorscale=[[0, FONDO], [1, PURPLE]], zmin=0, zmax=1,
         texttemplate="%{z:.0%}", hoverongaps=False,
     ))
-    fig_coh.update_layout(title="Retención por cohorte de alta", xaxis_title="Meses desde alta", yaxis_title="Cohorte")
+    fig_coh.update_layout(title="Retención por cohorte de alta (ventana de 30 días)", xaxis_title="Meses desde la primera factura", yaxis_title="Cohorte")
     fig_coh.update_yaxes(autorange="reversed")
 
     for f in (fig_activas, fig_nb, fig_coh):
@@ -1069,6 +1229,15 @@ def actualizar_churn(sesion):
     Input("ml-slider-umbral", "value"),
 )
 def actualizar_prediccion(sesion, var_contraste, top_k, umbral_pct):
+    try:
+        return _actualizar_prediccion(sesion, var_contraste, top_k, umbral_pct)
+    except Exception as e:
+        traceback.print_exc()
+        fig = go.Figure().update_layout(title=f"Error: {type(e).__name__}: {e}", **ESTILO_GRAFICA)
+        return "Error", "Error", "Error", "Error", fig, fig, f"Error: {e}", fig, "Error en el cálculo", []
+
+
+def _actualizar_prediccion(sesion, var_contraste, top_k, umbral_pct):
     umbral = (umbral_pct or 60) / 100.0
     top_k = int(top_k or 30)
 
@@ -1098,6 +1267,8 @@ def actualizar_prediccion(sesion, var_contraste, top_k, umbral_pct):
         hist = base_hist[base_hist["es_ultimo_corte"] == 0] if "es_ultimo_corte" in base_hist.columns else base_hist
         if hist.empty:
             hist = base_hist
+        if var_contraste not in hist.columns or "churn_30d" not in hist.columns:
+            hist = hist.assign(**{c: 0 for c in [var_contraste, "churn_30d"] if c not in hist.columns})
         g_ret = hist[hist["churn_30d"] == 0][var_contraste].dropna()
         g_chu = hist[hist["churn_30d"] == 1][var_contraste].dropna()
 
@@ -1130,12 +1301,15 @@ def actualizar_prediccion(sesion, var_contraste, top_k, umbral_pct):
     if sesion == "default" and HO5_DEFAULT is not None and not HO5_DEFAULT.empty:
         scoring = HO5_DEFAULT.copy()
         scoring["prob_churn_30d"] = pd.to_numeric(scoring["p_churn_30d"], errors="coerce")
-        scoring["valor_riesgo"] = pd.to_numeric(scoring.get("valor_mensual_reciente", 0), errors="coerce").fillna(0)
-        scoring["dias_sin_pago"] = pd.to_numeric(scoring.get("dias_sin_pago", 0), errors="coerce").fillna(0)
-        scoring["plan_concepto"] = scoring.get("plan_base_principal", "—")
-        scoring["accion_sugerida"] = scoring.get("accion_sugerida", "Revisar cuenta")
-        scoring["canal_contacto"] = scoring.get("canal_contacto", "Email / CS")
+        scoring["valor_riesgo"] = pd.to_numeric(scoring["valor_mensual_reciente"] if "valor_mensual_reciente" in scoring.columns else pd.Series(0, index=scoring.index), errors="coerce").fillna(0)
+        scoring["dias_sin_pago"] = pd.to_numeric(scoring["dias_sin_pago"] if "dias_sin_pago" in scoring.columns else pd.Series(0, index=scoring.index), errors="coerce").fillna(0)
+        for _dst, _src, _def in [("plan_concepto", "plan_base_principal", "—"),
+                                 ("accion_sugerida", "accion_sugerida", "Revisar cuenta"),
+                                 ("canal_contacto", "canal_contacto", "Email / CS")]:
+            scoring[_dst] = scoring[_src] if _src in scoring.columns else _def
     elif not base_hist.empty:
+        if "prob_churn_30d" not in base_hist.columns:
+            base_hist["prob_churn_30d"] = predecir_prob(base_hist, fallback=np.full(len(base_hist), 0.5))
         scoring = base_hist[base_hist["corte"] == base_hist["corte"].max()].copy()
         scoring["valor_riesgo"] = scoring["monto_prev"]
         scoring["dias_sin_pago"] = scoring["dias_desde_ultimo_pago"]
@@ -1186,7 +1360,7 @@ def actualizar_prediccion(sesion, var_contraste, top_k, umbral_pct):
 
     return (
         f"{n_eval:,}",
-        f"{n_alto:,} ({n_alto / n_eval:.0%})",
+        f"{n_alto:,} ({(n_alto / n_eval if n_eval else 0):.0%})",
         f"${monto_topk:,.0f}",
         f"{prob_media:.1%}",
         fig_imp,
@@ -1212,6 +1386,14 @@ def actualizar_prediccion(sesion, var_contraste, top_k, umbral_pct):
     Input("ml-slider-umbral", "value"),
 )
 def simular_riesgo(dias, pagos, prop_paid, monto, moneda, descuento, umbral_pct):
+    try:
+        return _simular_riesgo(dias, pagos, prop_paid, monto, moneda, descuento, umbral_pct)
+    except Exception as e:
+        traceback.print_exc()
+        return html.P(f"Error en simulador: {type(e).__name__}: {e}", style={"color": ROJO})
+
+
+def _simular_riesgo(dias, pagos, prop_paid, monto, moneda, descuento, umbral_pct):
     monto = float(monto or 0)
     umbral = (umbral_pct or 60) / 100.0
     fila = pd.DataFrame([{
@@ -1226,12 +1408,14 @@ def simular_riesgo(dias, pagos, prop_paid, monto, moneda, descuento, umbral_pct)
         "concepto_principal": "plan_base",
     }])
 
+    dias = dias or 0
+    pagos = pagos or 1
+    prop_paid = 1.0 if prop_paid is None else prop_paid
+    prob_aprox = float(1 / (1 + np.exp(-(0.06 * (dias - 25) - 0.15 * pagos + 1.5 * (1 - prop_paid)))))
     if ARTEFACTO_MODELO is not None:
-        pipe = ARTEFACTO_MODELO["pipeline"]
-        cols = ARTEFACTO_MODELO["cols_num"] + ARTEFACTO_MODELO["cols_cat"]
-        prob = float(pipe.predict_proba(fila[cols])[0, 1])
+        prob = float(predecir_prob(fila, fallback=np.array([prob_aprox]))[0])
     else:
-        prob = float(1 / (1 + np.exp(-(0.06 * (dias - 25) - 0.15 * pagos + 1.5 * (1 - prop_paid)))))
+        prob = prob_aprox
 
     if prob >= umbral:
         color, etiqueta = ROJO, "RIESGO ALTO DE ABANDONO"
